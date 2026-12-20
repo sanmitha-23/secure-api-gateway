@@ -150,6 +150,190 @@ Access the services locally:
 
 Open Grafana and view the **Blocked Requests by Reason** dashboard.
 
+## AWS Deployment
+
+The application can also be deployed on an AWS EC2 instance using a separate Docker Compose configuration. This keeps the local development stack unchanged while providing a lightweight cloud deployment.
+
+### Deployment Architecture
+
+```mermaid
+flowchart TD
+    A[Internet / Client] -->|HTTP :80| B[Caddy Reverse Proxy]
+    B -->|Allowed requests| C[Spring Boot Gateway :8080]
+    B -->|Prometheus endpoint| D[403 Forbidden]
+    C --> E[(Redis :6379)]
+```
+
+- **EC2:** Amazon Linux 2023 instance running Docker and Docker Compose.
+- **Caddy:** Public entry point on port 80. Reverse-proxies application requests to the gateway and blocks public access to Prometheus metrics.
+- **Gateway:** Spring Boot application, bound to the EC2 loopback interface on port 8080.
+- **Redis:** Password-protected and accessible only through the private Docker network. Data is persisted using a Docker volume.
+- **Prometheus/Grafana:** Not deployed on EC2 to keep resource usage low. The application still exposes metrics internally.
+
+### Prerequisites
+
+- AWS EC2 instance running Amazon Linux 2023.
+- Docker Engine and Docker Compose plugin installed.
+- SSH access using an EC2 key pair.
+- Security group allowing SSH (port 22) from your IP and HTTP (port 80) from the internet.
+- Docker running on the local machine to build the application image.
+
+### 1. Prepare the EC2 instance
+
+Connect to the instance:
+
+```bash
+ssh -i <key-file.pem> ec2-user@<EC2_PUBLIC_IP>
+```
+
+Install and start Docker if not already installed:
+
+```bash
+sudo dnf install docker -y
+sudo systemctl enable --now docker
+sudo usermod -aG docker ec2-user
+```
+
+Reconnect to SSH after adding the user to the Docker group.
+
+Install the Docker Compose plugin if required and verify:
+
+```bash
+docker --version
+docker compose version
+```
+
+### 2. Configure environment variables
+
+Create an EC2-only `.env` file in the project directory:
+
+```bash
+cd ~/secure-api-gateway
+umask 077
+
+cat > .env <<EOF
+JWT_SECRET=$(openssl rand -hex 32)
+DEMO_USERNAME=gateway-demo
+DEMO_PASSWORD=$(openssl rand -hex 16)
+REDIS_PASSWORD=$(openssl rand -hex 32)
+EOF
+
+chmod 600 .env
+```
+
+The `.env` file contains application credentials and secrets. It must never be committed to version control.
+
+### 3. Build and transfer the application image
+
+Build the AWS image locally:
+
+```bash
+docker build -t secure-api-gateway:aws .
+```
+
+Transfer it to EC2:
+
+```bash
+docker save secure-api-gateway:aws | gzip | \
+ssh -i <key-file.pem> ec2-user@<EC2_PUBLIC_IP> \
+'gunzip | docker load'
+```
+
+This avoids requiring a public container registry.
+
+### 4. Start the AWS deployment
+
+From the EC2 project directory:
+
+```bash
+docker compose --env-file .env -f docker-compose.aws.yml config --quiet
+
+docker compose --env-file .env -f docker-compose.aws.yml up -d
+```
+
+Check the running containers:
+
+```bash
+docker compose --env-file .env -f docker-compose.aws.yml ps
+```
+
+### 5. Verify the deployment
+
+Check application health:
+
+```bash
+curl -i http://localhost/actuator/health
+```
+
+Check that public Prometheus access is blocked:
+
+```bash
+curl -i http://localhost/actuator/prometheus
+```
+
+Expected: HTTP 403 Forbidden.
+
+Check sensitive Actuator endpoints:
+
+```bash
+curl -i http://localhost/actuator/env
+curl -i http://localhost/actuator/beans
+curl -i http://localhost/actuator/heapdump
+curl -i http://localhost/actuator/configprops
+```
+
+Expected: HTTP 403 Forbidden.
+
+Test login:
+
+```bash
+curl -i -X POST http://localhost/api/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"username":"gateway-demo","password":"<DEMO_PASSWORD>"}'
+```
+
+Use the JWT returned by login to test an authenticated endpoint:
+
+```bash
+curl -i http://localhost/api/gateway/users \
+  -H "Authorization: Bearer <JWT_TOKEN>"
+```
+
+### 6. Deployment management
+
+View logs:
+
+```bash
+docker compose --env-file .env -f docker-compose.aws.yml logs -f
+```
+
+Stop the application containers:
+
+```bash
+docker compose --env-file .env -f docker-compose.aws.yml down
+```
+
+Start them again:
+
+```bash
+docker compose --env-file .env -f docker-compose.aws.yml up -d
+```
+
+Redis data is retained in its Docker volume when containers are stopped or removed without deleting volumes.
+
+The EC2 instance can be stopped from the AWS Console when the deployment is not required. Its EBS storage remains attached, but its public IPv4 address may change after restarting.
+
+### AWS Deployment Security Decisions
+
+- The gateway's host port is bound to `127.0.0.1:8080`, preventing direct public access.
+- Caddy is the only public application entry point.
+- Redis has no host port mapping and requires password authentication.
+- Sensitive Actuator endpoints are not publicly accessible.
+- Caddy explicitly returns HTTP 403 for `/actuator/prometheus`.
+- Application secrets are supplied through environment variables and kept outside the Git repository.
+- This deployment currently uses HTTP, so credentials, JWT bearer tokens, and API traffic are not encrypted in transit. Do not use this configuration for sensitive production traffic.
+- HTTPS can be enabled by configuring a domain name pointing to the EC2 instance and allowing inbound TCP port 443. Caddy can then automatically provision and renew TLS certificates.
+
 ## Architecture
 
 ```mermaid
