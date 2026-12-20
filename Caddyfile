@@ -1,0 +1,6 @@
+:80 {
+    @metrics path /actuator/prometheus*
+    respond @metrics 403
+
+    reverse_proxy gateway:8080
+}
