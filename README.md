@@ -334,7 +334,363 @@ The EC2 instance can be stopped from the AWS Console when the deployment is not 
 - This deployment currently uses HTTP, so credentials, JWT bearer tokens, and API traffic are not encrypted in transit. Do not use this configuration for sensitive production traffic.
 - HTTPS can be enabled by configuring a domain name pointing to the EC2 instance and allowing inbound TCP port 443. Caddy can then automatically provision and renew TLS certificates.
 
+## Kubernetes Deployment
+
+The application can also be deployed locally on Kubernetes using [Kind](https://kind.sigs.k8s.io/). This setup demonstrates container orchestration, service discovery, ingress routing, horizontal replication, and network-level traffic isolation.
+
+### Kubernetes Architecture
+
+```mermaid
+flowchart TD
+    A[Client] --> B[Traefik Ingress Controller]
+    B --> C[Gateway ClusterIP Service]
+    C --> D[Gateway Pod 1]
+    C --> E[Gateway Pod 2]
+    C --> F[Gateway Pod 3]
+    D --> G[Redis Service]
+    E --> G
+    F --> G
+    G --> H[(Redis Pod)]
+    I[Calico NetworkPolicies] -.-> C
+    I -.-> G
+```
+
+### Technology and Components
+
+- **Kind:** Runs a local Kubernetes cluster using Docker containers.
+- **Calico v3.33.1:** Provides the Container Network Interface (CNI) and enforces Kubernetes NetworkPolicies.
+- **Traefik:** Ingress controller installed using Helm chart v43.4.0.
+- **Gateway:** Three Spring Boot application replicas managed by a Kubernetes Deployment.
+- **Redis:** A single Redis replica used for shared rate-limit state.
+- **ClusterIP Services:** Provide stable internal endpoints for Gateway and Redis.
+- **NetworkPolicies:** Restrict incoming traffic to Gateway and Redis pods.
+
+### Prerequisites
+
+- Docker
+- Kind
+- kubectl
+- Helm
+- JDK 25
+
+### 1. Create the Kind cluster
+
+The cluster uses a custom Pod CIDR of `192.168.0.0/16`. The default Kind CNI is disabled because Calico will provide networking.
+
+```bash
+kind create cluster \
+  --name secure-gateway-calico \
+  --config kind-calico.yaml
+```
+
+Verify the cluster:
+
+```bash
+kubectl get nodes
+kubectl config current-context
+```
+
+### 2. Install Calico
+
+Download the official Calico v3.33.1 manifest:
+
+```bash
+curl -LO https://raw.githubusercontent.com/projectcalico/calico/v3.33.1/manifests/calico.yaml
+```
+
+Configure `CALICO_IPV4POOL_CIDR` in the `calico-node` DaemonSet to match the Pod CIDR configured in `kind-calico.yaml`:
+
+```yaml
+- name: CALICO_IPV4POOL_CIDR
+  value: "192.168.0.0/16"
+```
+
+Apply the manifest:
+
+```bash
+kubectl apply -f calico.yaml
+```
+
+Wait for the node and Calico components to become ready:
+
+```bash
+kubectl get nodes
+kubectl get pods -A
+```
+
+### 3. Build and load the application image
+
+Build the Gateway Docker image locally:
+
+```bash
+docker compose build gateway
+```
+
+Load the image into the Kind cluster:
+
+```bash
+kind load docker-image secure-api-gateway-gateway:latest \
+  --name secure-gateway-calico
+```
+
+This makes the locally built image available to Kubernetes without requiring a container registry.
+
+### 4. Configure application secrets
+
+Create a Kubernetes Secret for the application credentials. The values below are examples; use appropriate demo credentials and a securely generated JWT secret.
+
+```bash
+export JWT_SECRET="$(openssl rand -base64 32)"
+export DEMO_USERNAME="demo"
+export DEMO_PASSWORD="demo1234"
+
+kubectl create secret generic gateway-secrets \
+  --from-literal=JWT_SECRET="$JWT_SECRET" \
+  --from-literal=DEMO_USERNAME="$DEMO_USERNAME" \
+  --from-literal=DEMO_PASSWORD="$DEMO_PASSWORD"
+
+unset JWT_SECRET DEMO_USERNAME DEMO_PASSWORD
+```
+
+Secrets are created directly in Kubernetes and are not stored in the Git repository.
+
+### 5. Deploy Gateway and Redis
+
+Apply the ConfigMap and application resources:
+
+```bash
+kubectl apply -f k8s/configmap.yaml
+kubectl apply -f k8s/redis.yaml
+kubectl apply -f k8s/redis-service.yaml
+kubectl apply -f k8s/gateway.yaml
+kubectl apply -f k8s/gateway-service.yaml
+```
+
+The ConfigMap provides non-sensitive application configuration, while the Secret provides credentials.
+
+The Gateway Deployment creates three replicas. Kubernetes Services provide stable internal endpoints for Gateway and Redis.
+
+Verify the deployments:
+
+```bash
+kubectl get deployments
+kubectl get pods
+kubectl get services
+```
+
+### 6. Install Traefik using Helm
+
+Add the Traefik Helm repository:
+
+```bash
+helm repo add traefik https://traefik.github.io/charts
+helm repo update
+```
+
+Install Traefik with a ClusterIP Service:
+
+```bash
+helm install traefik traefik/traefik \
+  --namespace traefik \
+  --create-namespace \
+  --version 43.4.0 \
+  --set service.type=ClusterIP \
+  --wait \
+  --timeout 3m
+```
+
+Verify the installation:
+
+```bash
+kubectl get pods -n traefik
+kubectl get services -n traefik
+kubectl get ingressclass
+```
+
+### 7. Configure Ingress routing
+
+Apply the Ingress resource:
+
+```bash
+kubectl apply -f k8s/ingress.yaml
+```
+
+The Ingress routes incoming HTTP requests through Traefik to the Gateway ClusterIP Service.
+
+Verify:
+
+```bash
+kubectl get ingress
+kubectl describe ingress gateway
+```
+
+### 8. Configure network isolation with Calico NetworkPolicies
+
+Apply a default-deny ingress policy to pods in the default namespace:
+
+```bash
+kubectl apply -f k8s/default-deny-ingress.yaml
+```
+
+Allow traffic from the Traefik namespace to Gateway pods:
+
+```bash
+kubectl apply -f k8s/allow-traefik-to-gateway.yaml
+```
+
+Allow Gateway pods to communicate with Redis on TCP port 6379:
+
+```bash
+kubectl apply -f k8s/allow-gateway-to-redis.yaml
+```
+
+These policies restrict incoming traffic:
+
+- Gateway accepts incoming traffic from the Traefik namespace on port 8080.
+- Redis accepts incoming traffic only from Gateway pods on port 6379.
+- Other incoming pod traffic in the default namespace is denied unless explicitly allowed.
+
+Verify the policies:
+
+```bash
+kubectl get networkpolicies
+```
+
+### 9. Access and verify the application
+
+Forward local port 8080 to the Traefik Service:
+
+```bash
+kubectl port-forward -n traefik service/traefik 8080:80
+```
+
+Keep this terminal running.
+
+In another terminal, check application health:
+
+```bash
+curl -i http://localhost:8080/actuator/health
+```
+
+Check readiness:
+
+```bash
+curl -i http://localhost:8080/actuator/health/readiness
+```
+
+Get a JWT using the demo credentials configured in Step 4:
+
+```bash
+curl -s -X POST http://localhost:8080/api/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"username":"demo","password":"demo1234"}'
+```
+
+Use the returned JWT to access a protected endpoint:
+
+```bash
+TOKEN="<paste-your-token-here>"
+
+curl http://localhost:8080/api/gateway/users \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+Expected response:
+
+```json
+[
+  {"id":1,"name":"Alice"},
+  {"id":2,"name":"Bob"}
+]
+```
+
+### 10. Verify network policy enforcement
+
+The network policies can be tested using a temporary pod.
+
+Create a test pod:
+
+```bash
+kubectl run network-test \
+  --image=busybox:1.36 \
+  --restart=Never \
+  --command -- sleep 3600
+```
+
+Attempt to access the Gateway Service directly:
+
+```bash
+kubectl exec network-test -- \
+  wget -T 5 -qO- http://gateway:8080/actuator/health
+```
+
+Attempt to access Redis directly:
+
+```bash
+kubectl exec network-test -- \
+  nc -z -w 5 redis 6379
+```
+
+Both connections should be blocked by the ingress NetworkPolicies.
+
+Remove the temporary test pod:
+
+```bash
+kubectl delete pod network-test
+```
+
+The application should still be accessible through Traefik, demonstrating that the explicitly allowed traffic paths continue to work.
+
+### Deployment management
+
+Inspect the cluster resources:
+
+```bash
+kubectl get nodes
+kubectl get pods -A
+kubectl get deployments
+kubectl get services
+kubectl get ingress
+kubectl get networkpolicies
+```
+
+View Gateway logs:
+
+```bash
+kubectl logs deployment/gateway
+```
+
+View Redis logs:
+
+```bash
+kubectl logs deployment/redis
+```
+
+Delete the Kubernetes deployment resources when no longer required:
+
+```bash
+kubectl delete -f k8s/
+```
+
+The Kind cluster can be deleted separately:
+
+```bash
+kind delete cluster --name secure-gateway-calico
+```
+
+### Kubernetes Deployment Notes
+
+- This is a local Kubernetes learning environment using Kind, not a managed production cluster.
+- The Gateway runs three replicas, while Redis runs a single replica.
+- Redis does not currently use persistent storage in this Kubernetes configuration.
+- Calico enforces ingress NetworkPolicies; egress traffic is not default-denied.
+- Traefik is exposed through a local port-forward rather than a public LoadBalancer.
+- The application image is loaded directly into Kind instead of being pulled from a container registry.
+- Kubernetes Secrets are created locally and are not committed to version control.
+
 ## Architecture
+
+### Application Request Flow
 
 ```mermaid
 flowchart TD
@@ -345,9 +701,9 @@ flowchart TD
     E -->|HTTP request - RestClient| F[Internal Mock Downstream Controller]
 ```
 
-The gateway makes an HTTP request to an internal mock endpoint in the same application deployment; the downstream service is not separately deployed.
+The request passes through a sequence of filters before reaching the Gateway Controller. Each filter acts as a centralized checkpoint for its respective responsibility, avoiding duplicated checks across individual endpoints.
 
-Each filter is a centralized checkpoint, rather than repeating checks per endpoint.
+The Gateway Controller uses Spring's `RestClient` to make an HTTP request to an internal mock endpoint. The downstream controller is part of the same Spring Boot application and is not deployed as a separate service.
 
 ## Tech stack
 
@@ -412,6 +768,7 @@ curl -i http://localhost:8080/api/gateway/users
 - **Local monitoring:** Prometheus and Grafana are available through Docker Compose for local demonstration; they are not hosted with the public Render deployment.
 - **Fixed-window rate limiting:** The Redis-backed rate limiter uses fixed 60-second windows. Requests near a window boundary may temporarily exceed the nominal limit across two adjacent windows.
 - **Heuristic input detection:** SQL injection and XSS detection use pattern matching and canonicalization. These controls are defense-in-depth measures, not replacements for parameterized queries, output encoding, and other application-level protections.
+- **Kubernetes environment:** The Kind deployment is a local learning environment. It uses a single Redis replica without persistent storage, and Traefik is exposed through port-forwarding rather than a public LoadBalancer.
 
 ## Design Decisions and Trade-offs
 
@@ -437,7 +794,7 @@ The current implementation uses a fixed-window algorithm because it is straightf
 
 The downstream endpoint is intentionally mocked and runs within the same application deployment. This keeps the project focused on demonstrating gateway-level security controls without introducing a separate service or database.
 
-The trade-off is that this setup does not demonstrate network-level isolation, service-to-service authentication, or failure handling across independently deployed services.
+The trade-off is that the downstream endpoint is not independently deployed. Although the Kubernetes setup demonstrates network-level isolation between the Gateway and Redis using Calico NetworkPolicies, it does not yet demonstrate network isolation, service-to-service authentication, or failure handling between independently deployed gateway and downstream services.
 
 ## What I'd improve at scale
 
